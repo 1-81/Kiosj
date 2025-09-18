@@ -1,0 +1,200 @@
+name: RDP
+on: workflow_dispatch
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 4320 # 72 ساعة
+    
+    steps:
+    - name: Configure Core RDP Settings
+      run: |
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+        netsh advfirewall firewall delete rule name="RDP-Tailscale"
+        netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+        Restart-Service -Name TermService -Force
+
+    - name: Create RDP User
+      run: |
+        $password = "admin@123"
+        $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+        if (-not (Get-LocalUser -Name "TOOLBOXLAP" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "TOOLBOXLAP" -Password $securePass -AccountNeverExpires
+        }
+        Add-LocalGroupMember -Group "Administrators" -Member "TOOLBOXLAP"
+        Add-LocalGroupMember -Group "Remote Desktop Users" -Member "TOOLBOXLAP"
+        echo "RDP_CREDS=User: TOOLBOXLAP | Password: $password" >> $env:GITHUB_ENV
+
+    - name: Install Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Upgrade pip
+      run: python -m pip install --upgrade pip setuptools wheel
+
+    - name: Install Essential Python Packages with Retry
+      shell: pwsh
+      run: |
+        $packages = @(
+            "requests", "numpy", "pandas", "matplotlib", "scipy",
+            "Flask", "Django", "pytest", "ipython", "cryptography", "pycryptodome"
+        )
+        $maxAttempts = 3
+        foreach ($pkg in $packages) {
+            $attempt = 0
+            do {
+                try {
+                    python -m pip install --upgrade $pkg
+                    break
+                } catch {
+                    $attempt++
+                    Write-Host "Install failed for $pkg. Attempt $attempt of $maxAttempts."
+                    if ($attempt -ge $maxAttempts) {
+                        throw $_
+                    }
+                    Start-Sleep -Seconds 10
+                }
+            } while ($attempt -lt $maxAttempts)
+        }
+
+    - name: Install Tailscale
+      run: |
+        $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+        $installerPath = "$env:TEMP\tailscale.msi"
+        Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+        Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+        Remove-Item $installerPath -Force
+
+    - name: Establish Tailscale Connection
+      run: |
+        # إنشاء ملف لحفظ معلومات الاتصال
+        $connectionInfoPath = "$env:TEMP\rdp_connection_info.txt"
+        "RDP Connection Information" | Out-File -FilePath $connectionInfoPath
+        "========================" | Out-File -FilePath $connectionInfoPath -Append
+        
+        # الاتصال بشبكة Tailscale
+        & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --reset
+        
+        $tsIP = $null
+        $retries = 0
+        while (-not $tsIP -and $retries -lt 15) {
+            $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+            if (-not $tsIP) {
+                Write-Host "Waiting for Tailscale IP assignment... ($retries/15)"
+                Start-Sleep -Seconds 5
+                $retries++
+            }
+        }
+        
+        if (-not $tsIP) {
+            Write-Error "Tailscale IP not assigned. Exiting."
+            exit 1
+        }
+        
+        # حفظ معلومات الاتصال
+        "IP Address: $tsIP" | Out-File -FilePath $connectionInfoPath -Append
+        "Username: TOOLBOXLAP" | Out-File -FilePath $connectionInfoPath -Append
+        "Password: admin@123" | Out-File -FilePath $connectionInfoPath -Append
+        "Connection Time: $(Get-Date)" | Out-File -FilePath $connectionInfoPath -Append
+        
+        echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+        echo "CONNECTION_INFO_PATH=$connectionInfoPath" >> $env:GITHUB_ENV
+
+    - name: Verify RDP Accessibility
+      run: |
+        Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+        $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -InformationLevel Quiet
+        if (-not $testResult) {
+            Write-Error "TCP connection to RDP port 3389 failed"
+            exit 1
+        }
+        Write-Host "TCP connectivity successful!"
+
+    - name: Monitor and Maintain Connection
+      run: |
+        # دالة لفحص حالة الاتصال
+        function Test-ConnectionStability {
+            param($ipAddress)
+            
+            $pingSuccess = Test-Connection -ComputerName $ipAddress -Count 2 -Quiet
+            $rdpPortSuccess = Test-NetConnection -ComputerName $ipAddress -Port 3389 -InformationLevel Quiet
+            
+            return ($pingSuccess -and $rdpPortSuccess)
+        }
+        
+        # دالة لإعادة الاتصال إذا لزم الأمر
+        function Reset-TailscaleConnection {
+            Write-Host "Resetting Tailscale connection..."
+            & "$env:ProgramFiles\Tailscale\tailscale.exe" down
+            Start-Sleep -Seconds 5
+            & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --reset
+            Start-Sleep -Seconds 10
+            
+            # الحصول على IP جديد
+            $newIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+            $retries = 0
+            while (-not $newIP -and $retries -lt 10) {
+                Start-Sleep -Seconds 5
+                $newIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+                $retries++
+            }
+            
+            if ($newIP) {
+                # تحديث ملف معلومات الاتصال
+                "IP Address Changed at $(Get-Date)" | Out-File -FilePath $env:CONNECTION_INFO_PATH -Append
+                "New IP Address: $newIP" | Out-File -FilePath $env:CONNECTION_INFO_PATH -Append
+                echo "TAILSCALE_IP=$newIP" >> $env:GITHUB_ENV
+                return $newIP
+            }
+            
+            return $null
+        }
+        
+        Write-Host "`n=== RDP ACCESS ==="
+        Write-Host "Address: $env:TAILSCALE_IP"
+        Write-Host "Username: TOOLBOXLAP"
+        Write-Host "Password: admin@123"
+        Write-Host "Connection info saved to: $env:CONNECTION_INFO_PATH"
+        Write-Host "==================`n"
+        
+        $endTime = (Get-Date).AddHours(72)
+        $checkInterval = 60 # فحص الاتصال كل دقيقة
+        $connectionFailures = 0
+        
+        while ((Get-Date) -lt $endTime) {
+            $isConnected = Test-ConnectionStability -ipAddress $env:TAILSCALE_IP
+            
+            if (-not $isConnected) {
+                $connectionFailures++
+                Write-Host "[$(Get-Date)] Connection issue detected. Failure count: $connectionFailures"
+                
+                if ($connectionFailures -ge 3) {
+                    Write-Host "Attempting to reestablish Tailscale connection..."
+                    $newIP = Reset-TailscaleConnection
+                    
+                    if ($newIP) {
+                        Write-Host "Connection reestablished. New IP: $newIP"
+                        $connectionFailures = 0
+                    } else {
+                        Write-Host "Failed to reestablish connection."
+                    }
+                }
+            } else {
+                if ($connectionFailures -gt 0) {
+                    Write-Host "[$(Get-Date)] Connection restored"
+                    $connectionFailures = 0
+                }
+            }
+            
+            # تحديث وقت التشغيل المتبقي في الملف
+            $timeRemaining = ($endTime - (Get-Date)).ToString("hh\:mm\:ss")
+            "[$(Get-Date)] RDP Active - Time remaining: $timeRemaining" | Out-File -FilePath $env:CONNECTION_INFO_PATH -Append
+            
+            Write-Host "[$(Get-Date)] RDP Active - Time remaining: $timeRemaining - Failures: $connectionFailures"
+            Start-Sleep -Seconds $checkInterval
+        }
+        
+        Write-Host "72-hour period completed. Shutting down RDP session."
